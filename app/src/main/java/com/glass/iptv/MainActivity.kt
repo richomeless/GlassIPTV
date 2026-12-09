@@ -7,6 +7,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -1532,6 +1536,19 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
     var playing by remember { mutableStateOf(player?.isPlaying == true) }
     var error by remember { mutableStateOf<String?>(null) }
     var full by remember { mutableStateOf(false) }
+    var fsDir by remember { mutableStateOf(1f) }
+    val gravX = remember { floatArrayOf(0f) }
+    DisposableEffect(Unit) {
+        val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val sensor = sm?.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val l = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) { gravX[0] = gravX[0] * 0.7f + e.values[0] * 0.3f }
+            override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+        }
+        if (sm != null && sensor != null) sm.registerListener(l, sensor, SensorManager.SENSOR_DELAY_UI)
+        onDispose { sm?.unregisterListener(l) }
+    }
+    fun curDir(): Float = if (gravX[0] > 1.5f) 1f else if (gravX[0] < -1.5f) -1f else fsDir
     // الأزرار تختفي تلقائياً بعد 5 ثواني من ظهورها (يتجدد العد عند أي لمسة على الأزرار)
     var uiTick by remember { mutableStateOf(0) }
     LaunchedEffect(cur, ui, menu, uiTick) {
@@ -1774,6 +1791,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
 
     fun setFull(on: Boolean) {
         if (on == full) return
+        if (on) fsDir = curDir()
         full = on
         if (on) ui = false   // عند التكبير الأزرار وسلايدر الصوت تنخفي حتى لو كانت ظاهرة
         bars(!on)
@@ -2166,8 +2184,8 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                 val tot = ch.position - down.position
                                 // اتجاهات الصورة: بعد التدوير مع عقارب الساعة، فوق الصورة = يمين الجهاز
                                 val rot = full && size.height > size.width
-                                val ay = if (rot) -tot.x else tot.y
-                                val ax = if (rot) tot.y else tot.x
+                                val ay = if (rot) -fsDir * tot.x else tot.y
+                                val ax = if (rot) fsDir * tot.y else tot.x
                                 if (!moved && tot.getDistance() > viewConfiguration.touchSlop) {
                                     moved = true
                                     val vert = kotlin.math.abs(ay) > kotlin.math.abs(ax)
@@ -2186,6 +2204,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                         // سحب للأسفل شبه عمودي، أو الفيديو مقرّب وواصل لحافته العليا: نقبل الرمي
                                         mode = 3
                                     }
+                                    if (mode == 1) fsDir = curDir()
                                 }
                                 if (mode == 3) {
                                     // سحب للأسفل في البورتريه: الفيديو ينزل مع الإصبع (حتى لو مقرّب)
@@ -2280,7 +2299,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                 // عند الإفلات: نكمل للنهاية أو نرجع حسب المسافة والسرعة
                                 val v = vt.calculateVelocity()
                                 val rot = full && size.height > size.width
-                                val vy = if (rot) (if (mode == 2) maxOf(-v.x, v.y) else -v.x) else v.y
+                                val vy = if (rot) (if (mode == 2) maxOf(-fsDir * v.x, v.y) else -fsDir * v.x) else v.y
                                 val target = when {
                                     vy < -1200f -> 1f
                                     vy > 1200f -> 0f
@@ -2433,7 +2452,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                         val q = if (!portrait && full && fpDrag >= 0f) 1f - fp else 0f
                         val k = zoom * limScale.value * (1f - 0.15f * q)
                         scaleX = bx * k; scaleY = by * k
-                        rotationZ = (if (portrait) 90f * fp else 0f) + limShake.value * 0.12f
+                        rotationZ = (if (portrait) 90f * fsDir * fp else 0f) + limShake.value * 0.12f
                         translationX = panX + fsNowX() + limShake.value; translationY = panY + q * 0.4f * h + fsNowY()
                     }
                     AmbientGlow(pvRef, vAr, Modifier.graphicsLayer(videoXf))
@@ -2446,7 +2465,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                     val h = if (rot) cs.maxWidth else cs.maxHeight
                     val pl = m.measure(Constraints.fixed(w, h))
                     layout(cs.maxWidth, cs.maxHeight) {
-                        pl.placeWithLayer((cs.maxWidth - w) / 2, (cs.maxHeight - h) / 2) { rotationZ = if (rot) 90f else 0f }
+                        pl.placeWithLayer((cs.maxWidth - w) / 2, (cs.maxHeight - h) / 2) { rotationZ = if (rot) 90f * fsDir else 0f }
                     }
                 }) {
                     Box(Modifier.fillMaxSize()) {
