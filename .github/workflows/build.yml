@@ -1,7 +1,10 @@
 name: Build APK
 on:
   push:
+    branches: ['**']
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,3 +22,13 @@ jobs:
         with:
           name: GlassIPTV-apk
           path: app/build/outputs/apk/release/*.apk
+      - name: Publish release
+        if: github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          TAG="b${{ github.run_number }}"
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "GlassIPTV-$TAG.apk"
+          gh release create "$TAG" "GlassIPTV-$TAG.apk" --target "${{ github.sha }}" --title "Build #${{ github.run_number }}" --notes "${COMMIT_MSG:-Manual build}"
