@@ -179,6 +179,8 @@ class Store(ctx: Context) {
     fun hapVideo(): Boolean = p.getBoolean("hap_video", true)
     fun hapScroll(): Boolean = p.getBoolean("hap_scroll", true)
     fun setHap(key: String, b: Boolean) = p.edit().putBoolean(key, b).apply()
+    fun hapStyle(): Int = p.getInt("hap_style", 0)
+    fun setHapStyle(i: Int) = p.edit().putInt("hap_style", i).apply()
     fun pipMode(): Boolean = p.getBoolean("pip", true)
     fun setPipMode(b: Boolean) = p.edit().putBoolean("pip", b).apply()
     fun favs(): List<Channel> = (p.getString("fav", "") ?: "").split("\n").filter { it.isNotBlank() }.map {
@@ -438,6 +440,8 @@ fun HapticsSetting(all: Boolean, list: Boolean, video: Boolean, scroll: Boolean,
                    open: Boolean, onOpen: (Boolean) -> Unit) {
     val pal = LocalPal.current
     val rot by animateFloatAsState(if (open) 90f else 0f, spring(dampingRatio = 0.55f, stiffness = 320f), label = "hapRot")
+    val hapView = androidx.compose.ui.platform.LocalView.current
+    val hapCtx = LocalContext.current
     Column(Modifier.fillMaxWidth().glass(20.dp)) {
         Row(Modifier.fillMaxWidth().height(68.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).fillMaxHeight().clickable { onOpen(!open) }.padding(horizontal = 18.dp),
@@ -473,6 +477,20 @@ fun HapticsSetting(all: Boolean, list: Boolean, video: Boolean, scroll: Boolean,
                         exit = androidx.compose.animation.fadeOut(tween(120))
                     ))
                 }
+                Text("نمط اهتزاز النزول في قائمة تشغيل القنوات (البلاي ليست)", color = pal.textDim, fontSize = 13.sp,
+                    modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Glass IPTV", "Glass player").forEachIndexed { i, t ->
+                        SettingChoice(t, HapUi.style == i, all && scroll, Modifier.weight(1f), 13.sp) {
+                            if (HapUi.style != i) {
+                                HapUi.style = i
+                                Store(hapCtx).setHapStyle(i)
+                                scrollTickStyled(hapView)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
             }
         }
     }
@@ -698,6 +716,59 @@ object Hap {
     fun scrollAllowed(): Boolean = all && scroll
 }
 
+// scroll vibration style for the channel playlist: 0 = Glass IPTV, 1 = Glass player
+object HapUi { var style by mutableStateOf(0) }
+
+fun scrollTickStyled(v: View) { if (HapUi.style == 1) scrollTickP(v) else scrollTick(v) }
+
+// Glass player style (copied from GlassPlayer)
+private var softVibP: android.os.Vibrator? = null
+private var softPrimP = false
+fun scrollTickP(v: View) {
+    if (!Hap.scrollAllowed()) return
+    var done = false
+    try {
+        var vib = softVibP
+        if (vib == null) {
+            val ctx = v.context
+            vib = if (Build.VERSION.SDK_INT >= 31) {
+                ctx.getSystemService(android.os.VibratorManager::class.java).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            }
+            softVibP = vib
+            softPrimP = Build.VERSION.SDK_INT >= 30 &&
+                vib.areAllPrimitivesSupported(android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
+        }
+        if (vib != null && vib.hasVibrator()) {
+            val effect = if (softPrimP) {
+                android.os.VibrationEffect.startComposition()
+                    .addPrimitive(android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.6f)
+                    .compose()
+            } else {
+                android.os.VibrationEffect.createOneShot(5L, 60)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                vib.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_TOUCH))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(effect, android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+            }
+            done = true
+        }
+    } catch (_: Throwable) {}
+    if (!done) try {
+        val c = when {
+            Build.VERSION.SDK_INT >= 34 -> android.view.HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+            Build.VERSION.SDK_INT >= 27 -> android.view.HapticFeedbackConstants.TEXT_HANDLE_MOVE
+            else -> android.view.HapticFeedbackConstants.CLOCK_TICK
+        }
+        v.performHapticFeedback(c)
+    } catch (_: Throwable) {}
+}
+
 // نقرة ناعمة لتأثير برايل: PRIMITIVE_LOW_TICK بقوة متوسطة-منخفضة، أو نبضة قصيرة بسعة ضعيفة، مع تصنيفها كلمس عشان النظام ما يكتمها
 private var softVib: android.os.Vibrator? = null
 private var softPrim = false
@@ -799,7 +870,7 @@ fun ScrollTicks(state: LazyGridState, view: View) {
                     val interval = (260.0 * Math.pow(30.0 / 260.0, frac.toDouble())).toLong()
                     if (accum >= minPx && t - lastTickMs >= interval) {
                         lastTickMs = t; accum = 0f
-                        scrollTick(view)
+                        scrollTickStyled(view)
                     }
                 }
             }
@@ -1468,6 +1539,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
     var hapList by remember { mutableStateOf(store.hapList()) }
     var hapVideo by remember { mutableStateOf(store.hapVideo()) }
     var hapScroll by remember { mutableStateOf(store.hapScroll()) }
+    remember { HapUi.style = store.hapStyle() }
     SideEffect { Hap.all = hapAll; Hap.list = hapList; Hap.video = hapVideo; Hap.scroll = hapScroll; Hap.inPlayer = cur != null }
     var ui by remember { mutableStateOf(true) }
     var zoom by remember { mutableStateOf(1f) }
@@ -2576,7 +2648,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
         onHapScroll = { v ->
             hapScroll = v; Hap.scroll = v; store.setHap("hap_scroll", v)
             if (!v && !hapList && !hapVideo) { hapAll = false; Hap.all = false; store.setHap("hap_all", false) }
-            else if (v) scrollTick(hapticView)
+            else if (v) scrollTickStyled(hapticView)
         },
         onAddLink = { showSettings = false; showAdd = true },
         onLogs = { pullLogs() },
