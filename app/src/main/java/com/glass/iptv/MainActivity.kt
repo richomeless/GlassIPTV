@@ -480,8 +480,8 @@ fun HapticsSetting(all: Boolean, list: Boolean, video: Boolean, scroll: Boolean,
                 Text("نمط اهتزاز النزول في قائمة تشغيل القنوات (البلاي ليست)", color = pal.textDim, fontSize = 13.sp,
                     modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Glass IPTV", "Glass player").forEachIndexed { i, t ->
-                        SettingChoice(t, HapUi.style == i, all && scroll, Modifier.weight(1f), 13.sp) {
+                    listOf("Glass IPTV", "Glass player", "Glass Ripple").forEachIndexed { i, t ->
+                        SettingChoice(t, HapUi.style == i, all && scroll, Modifier.weight(1f), 12.sp) {
                             if (HapUi.style != i) {
                                 HapUi.style = i
                                 Store(hapCtx).setHapStyle(i)
@@ -719,7 +719,57 @@ object Hap {
 // scroll vibration style for the channel playlist: 0 = Glass IPTV, 1 = Glass player
 object HapUi { var style by mutableStateOf(0) }
 
-fun scrollTickStyled(v: View) { if (HapUi.style == 1) scrollTickP(v, 0.5f) else scrollTick(v) }
+fun scrollTickStyled(v: View) { when (HapUi.style) { 1 -> scrollTickP(v, 0.5f); 2 -> scrollTickR(v, 0.5f, 1f); else -> scrollTick(v) } }
+
+// Glass Ripple style: weak and irregular. Every pulse differs (strength, type, sometimes a tiny double flutter);
+// rhythm and strength follow the scroll speed (frac) and fade as a fling dies out (fade)
+private var vibR: android.os.Vibrator? = null
+private var primR = false
+fun scrollTickR(v: View, frac: Float, fade: Float) {
+    if (!Hap.scrollAllowed()) return
+    val rnd = kotlin.random.Random
+    val a = ((0.15f + 0.23f * frac.coerceIn(0f, 1f)) * (0.7f + 0.55f * rnd.nextFloat()) * (0.55f + 0.45f * fade.coerceIn(0f, 1f)))
+        .coerceIn(0.12f, 0.4f)
+    var done = false
+    try {
+        var vib = vibR
+        if (vib == null) {
+            val ctx = v.context
+            vib = if (Build.VERSION.SDK_INT >= 31) {
+                ctx.getSystemService(android.os.VibratorManager::class.java).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            }
+            vibR = vib
+            primR = Build.VERSION.SDK_INT >= 30 && vib.areAllPrimitivesSupported(
+                android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
+                android.os.VibrationEffect.Composition.PRIMITIVE_TICK)
+        }
+        if (vib != null && vib.hasVibrator()) {
+            val effect = if (primR) {
+                val c = android.os.VibrationEffect.startComposition()
+                c.addPrimitive(
+                    if (rnd.nextFloat() < 0.35f) android.os.VibrationEffect.Composition.PRIMITIVE_TICK
+                    else android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK, a)
+                if (rnd.nextFloat() < 0.18f) c.addPrimitive(
+                    android.os.VibrationEffect.Composition.PRIMITIVE_TICK, (a * 0.6f).coerceAtLeast(0.1f), 16 + rnd.nextInt(14))
+                c.compose()
+            } else {
+                android.os.VibrationEffect.createOneShot((3 + rnd.nextInt(4)).toLong(), (18 + 70 * a).toInt().coerceIn(1, 255))
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                vib.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_TOUCH))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(effect, android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+            }
+            done = true
+        }
+    } catch (_: Throwable) {}
+    if (!done) try { v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) } catch (_: Throwable) {}
+}
 
 // Glass player style: crisp "ratchet" click, one per fixed scroll distance, stronger the faster you scroll
 private var vibP: android.os.Vibrator? = null
@@ -846,6 +896,8 @@ fun ScrollTicks(state: LazyGridState, view: View) {
             var speed = 0f          // px/s بعد التنعيم
             var accum = 0f          // المسافة المقطوعة منذ آخر هزة
             var lastTickMs = 0L
+            var peakDp = 0f
+            var jit = 1f
             while (state.isScrollInProgress) {
                 androidx.compose.runtime.withFrameNanos { ns ->
                     val t = ns / 1_000_000L
@@ -863,7 +915,16 @@ fun ScrollTicks(state: LazyGridState, view: View) {
                     val frac = if (sDp <= slow) 0f else if (sDp >= fast) 1f
                         else (kotlin.math.ln(sDp / slow) / kotlin.math.ln(fast / slow))
                     val interval = (260.0 * Math.pow(30.0 / 260.0, frac.toDouble())).toLong()
-                    if (HapUi.style == 1) {
+                    if (HapUi.style == 2) {
+                        peakDp = if (sDp > peakDp) sDp else peakDp * 0.985f
+                        val fade = if (peakDp > 1f) (sDp / peakDp).coerceIn(0.35f, 1f) else 1f
+                        val gapMs = (240.0 * Math.pow(38.0 / 240.0, frac.toDouble()) * jit).toLong()
+                        if (accum >= minPx * 0.7f && t - lastTickMs >= gapMs) {
+                            lastTickMs = t; accum = 0f
+                            jit = 0.6f + 0.9f * kotlin.random.Random.nextFloat()
+                            scrollTickR(view, frac, fade)
+                        }
+                    } else if (HapUi.style == 1) {
                         if (accum >= detentPx && t - lastTickMs >= 22L) {
                             lastTickMs = t; accum %= detentPx
                             scrollTickP(view, frac)
