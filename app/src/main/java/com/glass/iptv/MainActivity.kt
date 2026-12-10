@@ -719,16 +719,17 @@ object Hap {
 // scroll vibration style for the channel playlist: 0 = Glass IPTV, 1 = Glass player
 object HapUi { var style by mutableStateOf(0) }
 
-fun scrollTickStyled(v: View) { if (HapUi.style == 1) scrollTickP(v) else scrollTick(v) }
+fun scrollTickStyled(v: View) { if (HapUi.style == 1) scrollTickP(v, 0.5f) else scrollTick(v) }
 
-// Glass player style (copied from GlassPlayer)
-private var softVibP: android.os.Vibrator? = null
-private var softPrimP = false
-fun scrollTickP(v: View) {
+// Glass player style: crisp "ratchet" click, one per fixed scroll distance, stronger the faster you scroll
+private var vibP: android.os.Vibrator? = null
+private var tickP = false
+fun scrollTickP(v: View, strength: Float = 0.5f) {
     if (!Hap.scrollAllowed()) return
+    val st = strength.coerceIn(0f, 1f)
     var done = false
     try {
-        var vib = softVibP
+        var vib = vibP
         if (vib == null) {
             val ctx = v.context
             vib = if (Build.VERSION.SDK_INT >= 31) {
@@ -736,17 +737,17 @@ fun scrollTickP(v: View) {
             } else {
                 @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
             }
-            softVibP = vib
-            softPrimP = Build.VERSION.SDK_INT >= 30 &&
-                vib.areAllPrimitivesSupported(android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
+            vibP = vib
+            tickP = Build.VERSION.SDK_INT >= 30 &&
+                vib.areAllPrimitivesSupported(android.os.VibrationEffect.Composition.PRIMITIVE_TICK)
         }
         if (vib != null && vib.hasVibrator()) {
-            val effect = if (softPrimP) {
+            val effect = if (tickP) {
                 android.os.VibrationEffect.startComposition()
-                    .addPrimitive(android.os.VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.6f)
+                    .addPrimitive(android.os.VibrationEffect.Composition.PRIMITIVE_TICK, 0.55f + 0.45f * st)
                     .compose()
             } else {
-                android.os.VibrationEffect.createOneShot(5L, 60)
+                android.os.VibrationEffect.createOneShot(8L, (90 + 120 * st).toInt())
             }
             if (Build.VERSION.SDK_INT >= 33) {
                 vib.vibrate(effect, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_TOUCH))
@@ -759,14 +760,7 @@ fun scrollTickP(v: View) {
             done = true
         }
     } catch (_: Throwable) {}
-    if (!done) try {
-        val c = when {
-            Build.VERSION.SDK_INT >= 34 -> android.view.HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
-            Build.VERSION.SDK_INT >= 27 -> android.view.HapticFeedbackConstants.TEXT_HANDLE_MOVE
-            else -> android.view.HapticFeedbackConstants.CLOCK_TICK
-        }
-        v.performHapticFeedback(c)
-    } catch (_: Throwable) {}
+    if (!done) try { v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) } catch (_: Throwable) {}
 }
 
 // نقرة ناعمة لتأثير برايل: PRIMITIVE_LOW_TICK بقوة متوسطة-منخفضة، أو نبضة قصيرة بسعة ضعيفة، مع تصنيفها كلمس عشان النظام ما يكتمها
@@ -838,6 +832,7 @@ fun ScrollTicks(state: LazyGridState, view: View) {
     LaunchedEffect(state) {
         val density = d.density
         val minPx = with(d) { 6.dp.toPx() }
+        val detentPx = with(d) { 20.dp.toPx() }
         fun posNow(): Float {
             val items = state.layoutInfo.visibleItemsInfo
             val f = items.firstOrNull() ?: return Float.NaN
@@ -868,9 +863,14 @@ fun ScrollTicks(state: LazyGridState, view: View) {
                     val frac = if (sDp <= slow) 0f else if (sDp >= fast) 1f
                         else (kotlin.math.ln(sDp / slow) / kotlin.math.ln(fast / slow))
                     val interval = (260.0 * Math.pow(30.0 / 260.0, frac.toDouble())).toLong()
-                    if (accum >= minPx && t - lastTickMs >= interval) {
+                    if (HapUi.style == 1) {
+                        if (accum >= detentPx && t - lastTickMs >= 22L) {
+                            lastTickMs = t; accum %= detentPx
+                            scrollTickP(view, frac)
+                        }
+                    } else if (accum >= minPx && t - lastTickMs >= interval) {
                         lastTickMs = t; accum = 0f
-                        scrollTickStyled(view)
+                        scrollTick(view)
                     }
                 }
             }
