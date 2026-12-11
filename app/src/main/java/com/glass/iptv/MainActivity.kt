@@ -1175,7 +1175,7 @@ fun Modifier.shimmerBorder(r: Dp): Modifier {
     }
 }
 
-// سلايدر صوت زجاجي: يتحكم بصوت مشغّل التطبيق، ويتذكر آخر مستوى
+// سلايدر صوت صغير ملاصق للستيتس بار من فوق (زي سلايدر صوت سناب شات): يتحكم بصوت مشغّل التطبيق ويتذكر آخر مستوى
 @Composable
 fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
@@ -1190,23 +1190,24 @@ fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifi
     fun save() { prefs.edit().putFloat("v", vol).apply() }
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
-            modifier.fillMaxWidth().height(52.dp).glass(18.dp).shimmerBorder(18.dp).padding(horizontal = 16.dp),
+            modifier.width(168.dp).height(28.dp).glass(14.dp).padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 if (vol <= 0.001f) IVolOff else if (vol < 0.34f) IVolLow else if (vol < 0.67f) IVolMid else IVolHigh,
-                contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp).clickable { onTouch(); set(if (vol > 0.001f) 0f else 1f); save() }
+                contentDescription = null, tint = Color.White,
+                modifier = Modifier.size(16.dp).clickable { onTouch(); set(if (vol > 0.001f) 0f else 1f); save() }
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(8.dp))
             Box(
                 Modifier.weight(1f).fillMaxHeight()
                     .pointerInput(Unit) {
-                        val r = 10.dp.toPx()
+                        val r = 5.dp.toPx()
                         fun frac(x: Float) = ((x - r) / (size.width - 2f * r).coerceAtLeast(1f)).coerceIn(0f, 1f)
                         detectTapGestures { o -> onTouch(); set(frac(o.x)); save() }
                     }
                     .pointerInput(Unit) {
-                        val r = 10.dp.toPx()
+                        val r = 5.dp.toPx()
                         fun frac(x: Float) = ((x - r) / (size.width - 2f * r).coerceAtLeast(1f)).coerceIn(0f, 1f)
                         detectHorizontalDragGestures(
                             onDragStart = { o -> onTouch(); set(frac(o.x)) },
@@ -1215,21 +1216,18 @@ fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifi
                     }
             ) {
                 androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                    val r = 10.dp.toPx()
-                    val th = 6.dp.toPx()
+                    val r = 5.dp.toPx()
+                    val th = 3.dp.toPx()
                     val cy = size.height / 2f
                     val x = r + vol * (size.width - 2f * r)
-                    drawRoundRect(Color.White.copy(0.20f), Offset(r, cy - th / 2f), Size(size.width - 2f * r, th), CornerRadius(th / 2f))
+                    drawRoundRect(Color.White.copy(0.25f), Offset(r, cy - th / 2f), Size(size.width - 2f * r, th), CornerRadius(th / 2f))
                     if (x > r) drawRoundRect(
-                        Brush.horizontalGradient(listOf(Color(0xFFA9D2FF), Color.White), startX = r, endX = x.coerceAtLeast(r + 1f)),
+                        Color.White,
                         Offset(r, cy - th / 2f), Size(x - r, th), CornerRadius(th / 2f)
                     )
-                    drawCircle(Brush.radialGradient(listOf(Color.White.copy(0.55f), Color.Transparent), center = Offset(x, cy), radius = r * 2f), radius = r * 2f, center = Offset(x, cy))
-                    drawCircle(Color.White, radius = r * 0.75f, center = Offset(x, cy))
+                    drawCircle(Color.White, radius = r * 0.8f, center = Offset(x, cy))
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            Text("${(vol * 100).toInt()}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.width(30.dp), textAlign = TextAlign.End)
         }
     }
 }
@@ -2614,7 +2612,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                         }) {
                             Row(
                                 Modifier.align(Alignment.TopStart).graphicsLayer { translationY = -(1f - uiAlpha) * 28.dp.toPx() }
-                                    .fillMaxWidth().statusBarsPadding().padding(12.dp),
+                                    .fillMaxWidth().statusBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 12.dp, top = 40.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
                             ) {
                                 GlassIcon(IBack, Modifier.width(64.dp)) { close() }
@@ -2630,12 +2628,20 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                     zoom = 1f; panX = 0f; panY = 0f
                                 }
                             }
+                            // سلايدر الصوت: صغير وملاصق للستيتس بار من فوق، وبيختفي ويظهر مع باقي الأزرار
+                            player?.let {
+                                GlassVolume(
+                                    it, { uiTick++ },
+                                    Modifier.align(Alignment.TopCenter)
+                                        .graphicsLayer { translationY = -(1f - uiAlpha) * 28.dp.toPx() }
+                                        .statusBarsPadding().padding(top = 4.dp)
+                                )
+                            }
                             Column(
                                 Modifier.align(Alignment.BottomCenter).graphicsLayer { translationY = (1f - uiAlpha) * 28.dp.toPx() }
                                     .fillMaxWidth().navigationBarsPadding().padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                            player?.let { GlassVolume(it, { uiTick++ }) }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 GlassIcon(if (playing) IPause else IPlay, Modifier.weight(1f)) {
                                     uiTick++
