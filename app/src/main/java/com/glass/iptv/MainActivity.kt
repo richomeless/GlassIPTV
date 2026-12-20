@@ -1036,7 +1036,7 @@ fun impactBuzz(v: View, s: Float) {
 
 // زر حي: يصغر وهو مضغوط ويرتد، يتوهج عند اللمس، وإطاره يلمع بدوران بطيء جداً وسلس، مع هزة عند الضغط وعند الرفع
 @Composable
-fun Modifier.liveGlass(r: Dp, onClick: () -> Unit): Modifier {
+fun Modifier.liveGlass(r: Dp, frostId: String? = null, onClick: () -> Unit): Modifier {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val view = androidx.compose.ui.platform.LocalView.current
@@ -1045,7 +1045,8 @@ fun Modifier.liveGlass(r: Dp, onClick: () -> Unit): Modifier {
         if (pressed) { armed[0] = true; buzz(view, false) }
         else if (armed[0]) { armed[0] = false; buzz(view, true) }
     }
-    val sc by animateFloatAsState(if (pressed) 0.88f else 1f, spring(dampingRatio = 0.4f, stiffness = 520f), label = "sc")
+    val scState = animateFloatAsState(if (pressed) 0.88f else 1f, spring(dampingRatio = 0.4f, stiffness = 520f), label = "sc")
+    val sc by scState
     val gl by animateFloatAsState(if (pressed) 1f else 0f, tween(if (pressed) 90 else 420), label = "gl")
     val ang by rememberInfiniteTransition(label = "rot").animateFloat(
         initialValue = 0f, targetValue = 360f,
@@ -1053,7 +1054,7 @@ fun Modifier.liveGlass(r: Dp, onClick: () -> Unit): Modifier {
     )
     return this
         .graphicsLayer { scaleX = sc; scaleY = sc }
-        .glass(r)
+        .glassOrFrost(r, frostId, scState)
         .drawWithContent {
             drawContent()
             val cr = CornerRadius(r.toPx())
@@ -1236,7 +1237,7 @@ fun VolumeHud() {
 
 // سلايدر صوت زجاجي: يتحكم بصوت مشغّل التطبيق، ويتذكر آخر مستوى
 @Composable
-fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifier) {
+fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifier, frostId: String? = null) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("glass_volume", Context.MODE_PRIVATE) }
     var vol by remember(player) { mutableFloatStateOf(player.volume.coerceIn(0f, 1f)) }
@@ -1249,7 +1250,7 @@ fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifi
     fun save() { prefs.edit().putFloat("v", vol).apply() }
     androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
-            modifier.fillMaxWidth().height(52.dp).glass(18.dp).shimmerBorder(18.dp).padding(horizontal = 16.dp),
+            modifier.fillMaxWidth().height(52.dp).glassOrFrost(26.dp, frostId).shimmerBorder(26.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -1294,9 +1295,9 @@ fun GlassVolume(player: Player, onTouch: () -> Unit, modifier: Modifier = Modifi
 }
 
 @Composable
-fun GlassButton(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun GlassButton(text: String, modifier: Modifier = Modifier, frostId: String? = null, onClick: () -> Unit) {
     Box(
-        modifier.height(52.dp).liveGlass(18.dp, onClick).padding(horizontal = 8.dp),
+        modifier.height(52.dp).liveGlass(26.dp, frostId, onClick).padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center
     ) { Text(text, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1) }
 }
@@ -1320,11 +1321,23 @@ val IMore = mkIcon("M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0
 val IHead = mkIcon("M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z")
 
 @Composable
-fun GlassIcon(icon: ImageVector, modifier: Modifier = Modifier, tint: Color = Color.White, onClick: () -> Unit) {
+fun GlassIcon(icon: ImageVector, modifier: Modifier = Modifier, tint: Color = Color.White, frostId: String? = null, onClick: () -> Unit) {
     Box(
-        modifier.height(52.dp).liveGlass(18.dp, onClick),
+        modifier.height(52.dp).liveGlass(26.dp, frostId, onClick),
         contentAlignment = Alignment.Center
     ) { Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp)) }
+}
+
+// زر التشغيل/الإيقاف الدائري بمنتصف الشاشة (نفس Glass Player)
+@Composable
+fun PlayButton(playing: Boolean, modifier: Modifier = Modifier, diameter: Dp = 88.dp, frostId: String? = null, onClick: () -> Unit) {
+    Box(
+        modifier.size(diameter).liveGlass(diameter / 2, frostId, onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(if (playing) IPause else IPlay, contentDescription = null, tint = Color.White,
+            modifier = Modifier.size(diameter * 0.46f))
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1691,6 +1704,7 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
     val winPortraitNow by rememberUpdatedState(cfg.orientation == Configuration.ORIENTATION_PORTRAIT)
     var vAr by remember { mutableStateOf(0f) }
     var pvRef by remember { mutableStateOf<PlayerView?>(null) }
+    val frostCtl = remember { FrostCtl() }
     val ctlRot by remember { derivedStateOf { fpNow() > 0.5f } }
     val chipX = remember { mutableStateMapOf<Int, Float>() }
     var dotLeft by remember { mutableStateOf(0f) }
@@ -1699,6 +1713,14 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
         animationSpec = tween(durationMillis = if (ui) 280 else 650, easing = FastOutSlowInEasing),
         label = "ui"
     )
+    // شفافية أزرار الواجهة الحية (تُستخدم للأزرار نفسها ولخلفية الفروستد خلفها)
+    fun ctlAlpha(h: Float): Float {
+        val fp = fpNow()
+        val steady = kotlin.math.max((1f - fp * 4f).coerceIn(0f, 1f), ((fp - 0.75f) * 4f).coerceIn(0f, 1f))
+        val dd = if (flying) 0f else (1f - dyNow() / (h * 0.1f)).coerceIn(0f, 1f)
+        return uiAlpha * ((reveal.value - 0.6f) / 0.4f).coerceIn(0f, 1f) * steady * dd *
+            (1f - kotlin.math.sqrt(fsNowX() * fsNowX() + fsNowY() * fsNowY()) / (h * 0.1f)).coerceIn(0f, 1f)
+    }
     var quals by remember { mutableStateOf(listOf<Pair<Int, TrackSelectionOverride>>()) }
     var qSel by remember { mutableStateOf<Int?>(null) }
     var vh by remember { mutableStateOf(0) }
@@ -2652,6 +2674,13 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                     }
                     AmbientGlow(pvRef, vAr, Modifier.graphicsLayer(videoXf))
                     Video(it, Modifier.graphicsLayer(videoXf), onView = { v -> pvRef = v })
+                    // خلفية الزجاج المصنفر: لقطة حية من الفيديو تتموّه وتُقصّ خلف كل زر
+                    FrostBackdrop(pvRef, (if (uiAlpha > 0.01f) frostCtl.rects.map { (id, rc) ->
+                        FrostItem(rc, frostCtl.corners[id] ?: -1f, 1f, { h -> ctlAlpha(h) }) {
+                            frostCtl.scales[id]?.value
+                            frostCtl.coords[id]?.let { c -> if (c.isAttached) c.boundsInRoot() else null }
+                        }
+                    } else emptyList()), videoXf, ctlRot)
                 }
                 // الأزرار تتدور مع الفيديو: نعيد ترتيبها بمقاس الشاشة بعد التدوير
                 Box(Modifier.fillMaxSize().layout { m, cs ->
@@ -2669,23 +2698,21 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                 modifier = Modifier.align(Alignment.Center).padding(24.dp))
                         }
                         if (uiAlpha > 0.01f) Box(Modifier.fillMaxSize().graphicsLayer {
-                            val fp = fpNow()
-                    val steady = kotlin.math.max((1f - fp * 4f).coerceIn(0f, 1f), ((fp - 0.75f) * 4f).coerceIn(0f, 1f))
-                    val dd = if (flying) 0f else (1f - dyNow() / (size.height * 0.1f)).coerceIn(0f, 1f)
-                    alpha = uiAlpha * ((reveal.value - 0.6f) / 0.4f).coerceIn(0f, 1f) * steady * dd * (1f - kotlin.math.sqrt(fsNowX() * fsNowX() + fsNowY() * fsNowY()) / (size.height * 0.1f)).coerceIn(0f, 1f)
+                            alpha = ctlAlpha(size.height)
                         }) {
+                          androidx.compose.runtime.CompositionLocalProvider(LocalFrostCtl provides frostCtl) {
                             Row(
                                 Modifier.align(Alignment.TopStart).graphicsLayer { translationY = -(1f - uiAlpha) * 28.dp.toPx() }
                                     .fillMaxWidth().statusBarsPadding().padding(12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
                             ) {
-                                GlassIcon(IBack, Modifier.width(64.dp)) { close() }
+                                GlassIcon(IBack, Modifier.width(52.dp), frostId = "back") { close() }
                                 Text(cleanName(c.name), color = Color.White, maxLines = 1, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                 // زر نسبة الشاشة: يبدّل بين 16:9 و 4:3
                                 val arNat = if (vAr > 0f) vAr else 16f / 9f
                                 val nat169 = arNat >= 1.55f
                                 val label = if (arForced != nat169) "16:9" else "4:3"
-                                GlassButton(label, Modifier.width(64.dp)) {
+                                GlassButton(label, Modifier.width(64.dp), frostId = "ar") {
                                     uiTick++; buzz(hapticView, false)
                                     arForced = !arForced
                                     store.setArFlip(c.url, arForced)
@@ -2697,14 +2724,10 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                     .fillMaxWidth().navigationBarsPadding().padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                            player?.let { GlassVolume(it, { uiTick++ }) }
+                            player?.let { GlassVolume(it, { uiTick++ }, frostId = "vol") }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GlassIcon(if (playing) IPause else IPlay, Modifier.weight(1f)) {
-                                    uiTick++
-                                    player?.let { if (it.isPlaying) it.pause() else it.play() }
-                                }
                                 Box(Modifier.weight(1f)) {
-                                    GlassButton(if (qSel != null) "$qSel" else if (vh > 0) "$vh" else "—", Modifier.fillMaxWidth()) { menu = true }
+                                    GlassButton(if (qSel != null) "$qSel" else if (vh > 0) "$vh" else "—", Modifier.fillMaxWidth(), frostId = "quality") { menu = true }
                                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                         DropdownMenuItem(text = { Text("تلقائي") }, onClick = { setQuality(null, null); menu = false })
                                         quals.forEach { (h, o) ->
@@ -2712,11 +2735,17 @@ fun App(player: Player?, inPip: Boolean, openReq: Int, themeMode: Int, themeStyl
                                         }
                                     }
                                 }
-                                GlassIcon(if (pipMode) IPip else IHead, Modifier.weight(1f)) {
+                                GlassIcon(if (pipMode) IPip else IHead, Modifier.weight(1f), frostId = "pip") {
                                     uiTick++; pipMode = !pipMode; store.setPipMode(pipMode)
                                 }
                             }
                             }
+                            // زر التشغيل/الإيقاف الدائري بمنتصف الشاشة
+                            PlayButton(playing, Modifier.align(Alignment.Center), if (winPortraitNow) 62.dp else 88.dp, frostId = "play") {
+                                uiTick++
+                                player?.let { if (it.isPlaying) it.pause() else it.play() }
+                            }
+                          }
                         }
 
                     }
