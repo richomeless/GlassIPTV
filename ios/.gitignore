@@ -1,0 +1,7 @@
+# الخطوط والأيقونة تُنسخ/تُولّد وقت البناء من ملفات الأندرويد، ومشروع Xcode يولّده XcodeGen
+GlassIPTV/Fonts/
+GlassIPTV/Licenses/
+GlassIPTV/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+GlassIPTV.xcodeproj/
+build/
+*.ipa
