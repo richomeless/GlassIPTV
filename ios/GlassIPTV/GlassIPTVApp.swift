@@ -6,19 +6,29 @@ struct GlassIPTVApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(store)
-                .preferredColorScheme(scheme)
-                .onAppear { Haptics.enabled = store.haptics }
-                .onChange(of: store.haptics) { _, value in Haptics.enabled = value }
+            RootView().environmentObject(store)
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject private var store: Store
+    @Environment(\.colorScheme) private var systemScheme
+
+    private var dark: Bool {
+        switch store.appearance {
+        case .system: return systemScheme == .dark
+        case .light: return false
+        case .dark: return true
         }
     }
 
-    private var scheme: ColorScheme? {
-        switch store.appearance {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
+    var body: some View {
+        HomeView()
+            .environment(\.pal, Pal.make(dark: dark, mono: store.theme == .mono))
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(store.appearance.scheme)
+            .onAppear { Haptics.enabled = store.haptics }
+            .onChange(of: store.haptics) { _, v in Haptics.enabled = v }
     }
 }

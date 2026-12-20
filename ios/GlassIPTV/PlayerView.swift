@@ -2,218 +2,12 @@ import SwiftUI
 import AVFoundation
 import AVKit
 import MediaPlayer
-import Combine
 
-@MainActor
-final class PlayerController: NSObject, ObservableObject {
-    let player = AVPlayer()
-    @Published var isPlaying = false
-    @Published var isBuffering = true
-    @Published var reconnecting = false
-    @Published var errorMessage: String?
-    @Published var qualityLabel = "تلقائي"
+// ───────────────────────────────────────────────────────────────
+// طبقة الفيديو (AVPlayerLayer مباشرة) + PiP
+// ───────────────────────────────────────────────────────────────
 
-    private(set) var channel: Channel?
-    private var cancellables = Set<AnyCancellable>()
-    private var retries = 0
-    private var retryTask: Task<Void, Never>?
-    private var stallObserver: NSObjectProtocol?
-    weak var pipController: AVPictureInPictureController?
-    var pipAuto = true
-
-    override init() {
-        super.init()
-        player.automaticallyWaitsToMinimizeStalling = true
-        player.publisher(for: \.timeControlStatus)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                guard let self else { return }
-                self.isPlaying = status == .playing
-                self.isBuffering = status == .waitingToPlayAtSpecifiedRate && self.errorMessage == nil
-                if status == .playing {
-                    self.reconnecting = false
-                    self.retries = 0
-                }
-                self.updateNowPlaying()
-            }
-            .store(in: &cancellables)
-    }
-
-    func start(_ channel: Channel) {
-        self.channel = channel
-        retries = 0
-        errorMessage = nil
-        activateAudioSession()
-        setupRemoteCommands()
-        loadItem()
-        player.play()
-        updateNowPlaying()
-        loadArtwork()
-    }
-
-    private func loadItem() {
-        guard let channel, let url = URL(string: channel.url) else {
-            errorMessage = "رابط القناة غير صالح"
-            return
-        }
-        var headers: [String: String] = ["User-Agent": channel.ua.isEmpty ? M3U.browserUA : channel.ua]
-        if !channel.ref.isEmpty {
-            headers["Referer"] = channel.ref
-            if let refURL = URL(string: channel.ref), let host = refURL.host {
-                headers["Origin"] = "\(refURL.scheme ?? "https")://\(host)"
-            }
-        }
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 10
-        observe(item)
-        player.replaceCurrentItem(with: item)
-    }
-
-    private func observe(_ item: AVPlayerItem) {
-        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
-        stallObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.handleStall() }
-        }
-        item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                guard let self, status == .failed else { return }
-                self.handleFailure(item.error)
-            }
-            .store(in: &cancellables)
-    }
-
-    private func handleStall() {
-        guard channel != nil, errorMessage == nil else { return }
-        reconnecting = true
-        player.play()
-        scheduleRetryCheck()
-    }
-
-    private func handleFailure(_ error: Error?) {
-        guard channel != nil else { return }
-        if retries < 5 {
-            retries += 1
-            reconnecting = true
-            retryTask?.cancel()
-            retryTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, !Task.isCancelled, self.channel != nil else { return }
-                self.loadItem()
-                self.player.play()
-            }
-        } else {
-            reconnecting = false
-            isBuffering = false
-            let detail = error?.localizedDescription ?? ""
-            errorMessage = "تعذّر تشغيل القناة. ممكن الرابط منتهي، أو صيغة البث ما بيدعمها مشغّل الآيفون (AVPlayer).\n\(detail)"
-        }
-    }
-
-    private func scheduleRetryCheck() {
-        retryTask?.cancel()
-        retryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard let self, !Task.isCancelled, self.channel != nil else { return }
-            if self.player.timeControlStatus != .playing {
-                self.handleFailure(nil)
-            }
-        }
-    }
-
-    func retryNow() {
-        retries = 0
-        errorMessage = nil
-        reconnecting = true
-        loadItem()
-        player.play()
-    }
-
-    func togglePlay() {
-        if player.timeControlStatus == .playing {
-            player.pause()
-        } else {
-            if errorMessage != nil { retryNow() } else { player.play() }
-        }
-        updateNowPlaying()
-    }
-
-    func setQuality(label: String, peakBitRate: Double) {
-        qualityLabel = label
-        player.currentItem?.preferredPeakBitRate = peakBitRate
-    }
-
-    func stop() {
-        retryTask?.cancel()
-        channel = nil
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
-        stallObserver = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
-    }
-
-    private func activateAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
-        try? session.setActive(true)
-    }
-
-    private func setupRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.isEnabled = true
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.player.play() }
-            return .success
-        }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.player.pause() }
-            return .success
-        }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlay() }
-            return .success
-        }
-    }
-
-    private func updateNowPlaying() {
-        guard let channel else { return }
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info[MPMediaItemPropertyTitle] = channel.cleanName
-        info[MPMediaItemPropertyArtist] = "Glass IPTV"
-        info[MPNowPlayingInfoPropertyIsLiveStream] = true
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-    }
-
-    private func loadArtwork() {
-        guard let channel, let url = URL(string: channel.logo), !channel.logo.isEmpty else { return }
-        Task { [weak self] in
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let image = UIImage(data: data) else { return }
-            await MainActor.run {
-                guard let self, self.channel?.url == channel.url else { return }
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            }
-        }
-    }
-}
-
-// طبقة الفيديو + PiP
-struct VideoLayerView: UIViewRepresentable {
+struct VideoSurface: UIViewRepresentable {
     let controller: PlayerController
     var fill: Bool
 
@@ -223,236 +17,384 @@ struct VideoLayerView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> LayerView {
-        let view = LayerView()
-        view.backgroundColor = .black
-        view.playerLayer.player = controller.player
-        view.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        let v = LayerView()
+        v.backgroundColor = .clear
+        v.playerLayer.player = controller.player
+        v.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         if AVPictureInPictureController.isPictureInPictureSupported() {
-            let pip = AVPictureInPictureController(playerLayer: view.playerLayer)
+            let pip = AVPictureInPictureController(playerLayer: v.playerLayer)
+            pip?.delegate = controller.pipDelegate
             pip?.canStartPictureInPictureAutomaticallyFromInline = controller.pipAuto
-            controller.pipController = pip
+            controller.pip = pip
         }
-        return view
+        return v
     }
 
-    func updateUIView(_ view: LayerView, context: Context) {
-        view.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
-        controller.pipController?.canStartPictureInPictureAutomaticallyFromInline = controller.pipAuto
+    func updateUIView(_ v: LayerView, context: Context) {
+        v.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        controller.pip?.canStartPictureInPictureAutomaticallyFromInline = controller.pipAuto
     }
 }
 
-struct VolumeView: UIViewRepresentable {
+// ───────────────────────────────────────────────────────────────
+// الصوت: سلايدر زجاجي مربوط بصوت النظام (MPVolumeView مخفي يتحكم بالصوت ويمنع لوحة النظام)
+// ───────────────────────────────────────────────────────────────
+
+@MainActor
+final class SystemVolume: ObservableObject {
+    @Published var level: Float = AVAudioSession.sharedInstance().outputVolume
+    weak var slider: UISlider?
+    private var obs: NSKeyValueObservation?
+
+    init() {
+        obs = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let v = change.newValue else { return }
+            Task { @MainActor in self?.level = v }
+        }
+    }
+
+    func set(_ v: Float) {
+        level = v
+        slider?.value = v
+    }
+}
+
+struct HiddenVolume: UIViewRepresentable {
+    let vol: SystemVolume
+
     func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView()
-        view.showsRouteButton = false
-        view.tintColor = .white
-        return view
+        let v = MPVolumeView(frame: CGRect(x: -3000, y: -3000, width: 10, height: 10))
+        v.showsRouteButton = false
+        DispatchQueue.main.async { vol.slider = v.subviews.compactMap { $0 as? UISlider }.first }
+        return v
     }
-    func updateUIView(_ view: MPVolumeView, context: Context) {}
+
+    func updateUIView(_ v: MPVolumeView, context: Context) {
+        if vol.slider == nil { vol.slider = v.subviews.compactMap { $0 as? UISlider }.first }
+    }
 }
+
+struct GlassSlider: View {
+    @Binding var value: Double
+    var onChange: (Double) -> Void
+    @State private var lastStep = -1
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width
+            let r: CGFloat = 10
+            let x = r + CGFloat(value) * max(w - 2 * r, 1)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.22)).frame(height: 6)
+                Capsule()
+                    .fill(LinearGradient(colors: [Color(hex: 0xA9D2FF), .white], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(x, 0), height: 6)
+                Circle().fill(Color.white)
+                    .frame(width: 15, height: 15)
+                    .shadow(color: Color.white.opacity(0.55), radius: 6)
+                    .offset(x: x - 7.5)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0).onChanged { d in
+                    let f = Double(min(max((d.location.x - r) / max(w - 2 * r, 1), 0), 1))
+                    value = f
+                    onChange(f)
+                    let step = Int(f * 20)
+                    if step != lastStep { lastStep = step; Haptics.tick() }
+                }
+            )
+        }
+        .frame(height: 30)
+    }
+}
+
+// الإضاءة المحيطية: صورة 16×9 بكسل تتكبّر وتتموّه حوالين الفيديو
+struct GlowView: View {
+    let image: UIImage?
+    var body: some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .blur(radius: 46)
+                .opacity(0.55)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+// ───────────────────────────────────────────────────────────────
+// واجهة المشغّل
+// ───────────────────────────────────────────────────────────────
 
 struct PlayerView: View {
-    @EnvironmentObject private var store: Store
-    @Environment(\.dismiss) private var dismiss
     let channel: Channel
-    @StateObject private var controller = PlayerController()
+    var onClose: () -> Void
+
+    @EnvironmentObject private var store: Store
+    @ObservedObject private var c = PlayerController.shared
+    @StateObject private var vol = SystemVolume()
     @State private var showControls = true
     @State private var fill = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var drag: CGFloat = 0
+    @State private var zoom: CGFloat = 1
+    @State private var baseZoom: CGFloat = 1
+
+    init(channel: Channel, onClose: @escaping () -> Void) {
+        self.channel = channel
+        self.onClose = onClose
+    }
+
+    private let tint = Color.black.opacity(0.22)
 
     var body: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
+            let progress = min(max(drag / 300, 0), 1)
             ZStack {
                 Color.black.ignoresSafeArea()
-                VideoLayerView(controller: controller, fill: fill)
+                if store.ambient { GlowView(image: c.glowImage) }
+                VideoSurface(controller: c, fill: fill)
                     .ignoresSafeArea()
+                    .scaleEffect(zoom)
 
-                if controller.isBuffering && controller.errorMessage == nil {
+                if c.isBuffering && c.errorMessage == nil {
                     VStack(spacing: 12) {
                         ProgressView().tint(.white).scaleEffect(1.4)
-                        Text(controller.reconnecting ? "انقطع البث، جاري إعادة الاتصال..." : "جاري التحميل...")
+                        Text(c.reconnecting ? "انقطع البث، جاري إعادة الاتصال..." : "جاري التحميل...")
                             .font(.app(14)).foregroundStyle(.white.opacity(0.85))
                     }
-                    .padding(20)
-                    .glass(24, tint: Color.black.opacity(0.25))
+                    .padding(22)
+                    .frost(RoundedRectangle(cornerRadius: 24, style: .continuous), tint: tint, interactive: false)
+                    .allowsHitTesting(false)
                 }
 
-                if let error = controller.errorMessage {
+                if let error = c.errorMessage {
                     VStack(spacing: 14) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 30)).foregroundStyle(Color(red: 1, green: 0.42, blue: 0.42))
-                        Text(error)
-                            .font(.app(13))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
+                            .font(.system(size: 30)).foregroundStyle(Color(hex: 0xFF6B6B))
+                        Text(error).font(.app(13)).foregroundStyle(.white).multilineTextAlignment(.center)
                         Button {
-                            Haptics.tap()
-                            controller.retryNow()
-                            pokeControls()
+                            c.retryNow()
+                            poke()
                         } label: {
                             Text("إعادة المحاولة").font(.app(14, bold: true)).foregroundStyle(.white)
-                                .frame(width: 150, height: 52).glass(26, tint: Color.black.opacity(0.25))
+                                .frame(width: 150, height: 52)
+                                .frost(Capsule(), tint: tint)
                         }
-                        .buttonStyle(GlassButtonStyle())
+                        .buttonStyle(GlassPress())
                     }
                     .padding(24)
-                    .glass(24, tint: Color.black.opacity(0.30))
+                    .frost(RoundedRectangle(cornerRadius: 24, style: .continuous), tint: Color.black.opacity(0.3), interactive: false)
                     .padding(.horizontal, 28)
                 }
 
-                // طبقة لمس خلف الأزرار: ضغطة على الفراغ تظهر/تخفي التحكم،
-                // وضغطة على زر ما توصلها
+                // طبقة اللمس: ضغطة تظهر/تخفي الأزرار، سحب لأعلى = شاشة كاملة، سحب لأسفل = رجوع/إغلاق، قرص = زوم
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.25)) { showControls.toggle() }
-                        if showControls { pokeControls() }
+                        if showControls { poke() }
                     }
+                    .gesture(dragGesture(landscape: landscape))
+                    .simultaneousGesture(
+                        MagnifyGesture()
+                            .onChanged { zoom = min(max(baseZoom * $0.magnification, 1), 4) }
+                            .onEnded { _ in
+                                baseZoom = zoom
+                                if zoom < 1.05 { withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { zoom = 1; baseZoom = 1 } }
+                            }
+                    )
 
                 if showControls {
                     controls(landscape: landscape)
+                        .opacity(1 - Double(progress) * 3)
                         .transition(.opacity)
                 }
+
+                HiddenVolume(vol: vol).frame(width: 1, height: 1).allowsHitTesting(false)
             }
+            .offset(y: drag)
+            .scaleEffect(1 - 0.18 * progress)
+            .clipShape(RoundedRectangle(cornerRadius: 28 * progress, style: .continuous))
         }
         .environment(\.layoutDirection, .leftToRight)
         .statusBarHidden(!showControls)
+        .persistentSystemOverlays(showControls ? .automatic : .hidden)
         .onAppear {
-            controller.pipAuto = store.pipAuto
-            store.bumpCount(channel)
-            controller.start(channel)
-            pokeControls()
+            c.pipAuto = store.pipAuto
+            c.ambient = store.ambient
+            c.visible = true
+            if c.channel?.url != channel.url { c.start(channel) }
+            poke()
         }
+        .onChange(of: store.ambient) { _, v in c.ambient = v }
         .onDisappear {
             hideTask?.cancel()
-            if controller.pipController?.isPictureInPictureActive != true {
-                controller.stop()
-            }
+            c.visible = false
+            if c.pip?.isPictureInPictureActive != true { c.stop() }
         }
     }
 
-    private func pokeControls() {
+    // MARK: - الإيماءات
+
+    private func dragGesture(landscape: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 14)
+            .onChanged { v in
+                guard abs(v.translation.height) > abs(v.translation.width) else { return }
+                if !landscape && v.translation.height > 0 { drag = v.translation.height }
+            }
+            .onEnded { v in
+                let dy = v.translation.height
+                let vertical = abs(dy) > abs(v.translation.width)
+                if !landscape {
+                    if vertical && (dy > 140 || v.predictedEndTranslation.height > 380) {
+                        Haptics.tap()
+                        onClose()
+                        return
+                    }
+                    if vertical && dy < -90 {
+                        Haptics.tap()
+                        rotate(to: .landscape)
+                    }
+                } else if vertical && dy > 90 {
+                    Haptics.tap()
+                    rotate(to: .portrait)
+                }
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { drag = 0 }
+            }
+    }
+
+    private func rotate(to mask: UIInterfaceOrientationMask) {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+
+    private func poke() {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if controller.isPlaying && controller.errorMessage == nil {
-                    withAnimation(.easeInOut(duration: 0.35)) { showControls = false }
-                }
+            if c.isPlaying && c.errorMessage == nil {
+                withAnimation(.easeInOut(duration: 0.35)) { showControls = false }
             }
         }
     }
 
+    // MARK: - الأزرار (زجاج مصنفر أصلي، كلها دائرية/كبسولة مثل الأندرويد)
+
     @ViewBuilder
     private func controls(landscape: Bool) -> some View {
-        VStack {
-            HStack(spacing: 8) {
-                circleButton("chevron.left", size: 52) { close() }
-                Text(channel.cleanName)
-                    .font(.app(16, bold: true)).foregroundStyle(.white)
-                    .lineLimit(1)
-                    .shadow(color: .black.opacity(0.5), radius: 4, y: 1)
-                Spacer()
-                Button {
-                    Haptics.tap()
-                    fill.toggle()
-                    pokeControls()
-                } label: {
-                    Text(fill ? "ملء" : "احتواء")
-                        .font(.app(14, bold: true)).foregroundStyle(.white)
-                        .frame(width: 72, height: 52)
-                        .glass(26, tint: Color.black.opacity(0.22))
+        VStack(spacing: 0) {
+            FrostGroup(spacing: 12) {
+                HStack(spacing: 8) {
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 52, height: 52)
+                            .frost(Circle(), tint: tint)
+                    }
+                    .buttonStyle(GlassPress())
+
+                    Text(channel.cleanName)
+                        .font(.app(16, bold: true)).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.5), radius: 4, y: 1)
+                    Spacer()
+
+                    Button {
+                        fill.toggle()
+                        zoom = 1; baseZoom = 1
+                        poke()
+                    } label: {
+                        Text(fill ? "ملء" : "احتواء")
+                            .font(.app(14, bold: true)).foregroundStyle(.white)
+                            .frame(width: 72, height: 52)
+                            .frost(Capsule(), tint: tint)
+                    }
+                    .buttonStyle(GlassPress())
                 }
-                .buttonStyle(GlassButtonStyle())
             }
             Spacer()
-            // زر التشغيل الدائري بالمنتصف
+
             Button {
-                Haptics.tap()
-                controller.togglePlay()
-                pokeControls()
+                c.togglePlay()
+                poke()
             } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: c.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: landscape ? 40 : 28, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: landscape ? 88 : 62, height: landscape ? 88 : 62)
-                    .glass(landscape ? 44 : 31, tint: Color.black.opacity(0.22))
+                    .frost(Circle(), tint: tint)
             }
-            .buttonStyle(GlassButtonStyle())
+            .buttonStyle(GlassPress())
+
             Spacer()
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Image(systemName: "speaker.fill").foregroundStyle(.white).font(.system(size: 14))
-                    VolumeView().frame(height: 30)
-                    Image(systemName: "speaker.wave.3.fill").foregroundStyle(.white).font(.system(size: 14))
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 52)
-                .glass(26, tint: Color.black.opacity(0.22))
 
-                HStack(spacing: 8) {
-                    Menu {
-                        Button("تلقائي") { controller.setQuality(label: "تلقائي", peakBitRate: 0) }
-                        Button("1080p") { controller.setQuality(label: "1080", peakBitRate: 5_000_000) }
-                        Button("720p") { controller.setQuality(label: "720", peakBitRate: 2_500_000) }
-                        Button("480p") { controller.setQuality(label: "480", peakBitRate: 1_000_000) }
-                        Button("360p") { controller.setQuality(label: "360", peakBitRate: 600_000) }
-                    } label: {
-                        Text(controller.qualityLabel)
-                            .font(.app(14, bold: true)).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity).frame(height: 52)
-                            .glass(26, tint: Color.black.opacity(0.22))
+            FrostGroup(spacing: 10) {
+                VStack(spacing: 8) {
+                    HStack(spacing: 12) {
+                        Image(systemName: vol.level <= 0.01 ? "speaker.slash.fill" : "speaker.fill")
+                            .foregroundStyle(.white).font(.system(size: 15)).frame(width: 22)
+                        GlassSlider(value: Binding(get: { Double(vol.level) }, set: { _ in })) { f in
+                            vol.set(Float(f))
+                            poke()
+                        }
+                        Text("\(Int(vol.level * 100))")
+                            .font(.app(13, bold: true)).foregroundStyle(.white)
+                            .frame(width: 30, alignment: .trailing)
                     }
-                    .buttonStyle(GlassButtonStyle())
+                    .padding(.horizontal, 16)
+                    .frame(height: 52)
+                    .frost(Capsule(), tint: tint, interactive: false)
 
-                    Button {
-                        Haptics.tap()
-                        store.toggleFavorite(channel)
-                        pokeControls()
-                    } label: {
-                        Image(systemName: store.isFavorite(channel) ? "star.fill" : "star")
-                            .font(.system(size: 22))
-                            .foregroundStyle(store.isFavorite(channel) ? Color(red: 1, green: 0.84, blue: 0.04) : .white)
-                            .frame(maxWidth: .infinity).frame(height: 52)
-                            .glass(26, tint: Color.black.opacity(0.22))
-                    }
-                    .buttonStyle(GlassButtonStyle())
+                    HStack(spacing: 8) {
+                        Menu {
+                            Button("تلقائي") { c.setQuality(nil) }
+                            ForEach(c.qualities) { q in
+                                Button("\(q.height)p") { c.setQuality(q) }
+                            }
+                        } label: {
+                            Text(c.qualityLabel)
+                                .font(.app(14, bold: true)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity).frame(height: 52)
+                                .frost(Capsule(), tint: tint)
+                        }
 
-                    Button {
-                        Haptics.tap()
-                        controller.pipController?.startPictureInPicture()
-                        pokeControls()
-                    } label: {
-                        Image(systemName: "pip.enter")
-                            .font(.system(size: 22)).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity).frame(height: 52)
-                            .glass(26, tint: Color.black.opacity(0.22))
+                        Button {
+                            store.toggleFavorite(channel)
+                            poke()
+                        } label: {
+                            let fav = store.favURLs.contains(channel.url)
+                            Image(systemName: fav ? "star.fill" : "star")
+                                .font(.system(size: 22))
+                                .foregroundStyle(fav ? Color(hex: 0xFFD60A) : .white)
+                                .frame(maxWidth: .infinity).frame(height: 52)
+                                .frost(Capsule(), tint: tint)
+                        }
+                        .buttonStyle(GlassPress())
+
+                        Button {
+                            c.pip?.startPictureInPicture()
+                            poke()
+                        } label: {
+                            Image(systemName: "pip.enter")
+                                .font(.system(size: 22)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity).frame(height: 52)
+                                .frost(Capsule(), tint: tint)
+                        }
+                        .buttonStyle(GlassPress())
                     }
-                    .buttonStyle(GlassButtonStyle())
                 }
             }
         }
         .padding(12)
-    }
-
-    private func circleButton(_ symbol: String, size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .glass(size / 2, tint: Color.black.opacity(0.22))
-        }
-        .buttonStyle(GlassButtonStyle())
-    }
-
-    private func close() {
-        controller.pipController?.stopPictureInPicture()
-        controller.stop()
-        dismiss()
     }
 }
