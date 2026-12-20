@@ -1,4 +1,4 @@
-name: Build APK
+name: Build APK + IPA
 on:
   push:
     branches: ['**']
@@ -6,7 +6,8 @@ on:
 permissions:
   contents: write
 jobs:
-  build:
+  android:
+    name: Android APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,17 +19,119 @@ jobs:
         with:
           gradle-version: 8.9
       - run: gradle assembleRelease
+      - name: Rename APK
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" "GlassIPTV-b${{ github.run_number }}.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: GlassIPTV-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: GlassIPTV-b${{ github.run_number }}.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy fonts and licenses from Android app
+        run: |
+          mkdir -p ios/GlassIPTV/Fonts ios/GlassIPTV/Licenses
+          cp app/src/main/res/font/*.ttf ios/GlassIPTV/Fonts/
+          cp app/src/main/assets/licenses/*.txt ios/GlassIPTV/Licenses/
+      - name: Generate app icon
+        run: swift ios/scripts/make_icon.swift ios/GlassIPTV/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml --project ios
+      - name: Build unsigned IPA app
+        run: |
+          xcodebuild \
+            -project ios/GlassIPTV.xcodeproj \
+            -scheme GlassIPTV \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            MARKETING_VERSION="1.0.${{ github.run_number }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package IPA
+        run: |
+          APP=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP"
+          echo "App: $APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "GlassIPTV-b${{ github.run_number }}.ipa" Payload
+          unzip -l "GlassIPTV-b${{ github.run_number }}.ipa" | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassIPTV-ipa
+          path: GlassIPTV-b${{ github.run_number }}.ipa
+          if-no-files-found: error
+
+  release:
+    name: Publish release (APK + IPA)
+    needs: [android, ios]
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: GlassIPTV-apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: GlassIPTV-ipa
+      - name: Generate SideStore/AltStore source
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          n = os.environ["RUN_NUMBER"]
+          ipa = f"GlassIPTV-b{n}.ipa"
+          source = {
+              "name": "Glass IPTV",
+              "identifier": "com.glass.iptv.source",
+              "apps": [{
+                  "name": "Glass IPTV",
+                  "bundleIdentifier": "com.glass.iptv",
+                  "developerName": "richomeless",
+                  "version": f"1.0.{n}",
+                  "versionDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "downloadURL": f"https://github.com/richomeless/GlassIPTV/releases/download/b{n}/{ipa}",
+                  "localizedDescription": "مشغّل IPTV بتصميم زجاجي: قوائم M3U، مفضلة، PiP، وصوت بالخلفية.",
+                  "size": os.path.getsize(ipa),
+              }],
+              "news": [],
+          }
+          with open("altstore.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, ensure_ascii=False, indent=2)
+          print(json.dumps(source, ensure_ascii=False, indent=2))
+          PY
       - name: Publish release
-        if: github.ref_type == 'branch'
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           TAG="b${{ github.run_number }}"
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
-          cp "$APK" "GlassIPTV-$TAG.apk"
-          gh release create "$TAG" "GlassIPTV-$TAG.apk" --target "${{ github.sha }}" --title "Build #${{ github.run_number }}" --notes "${COMMIT_MSG:-Manual build}"
+          ls -la
+          test -f "GlassIPTV-$TAG.apk"
+          test -f "GlassIPTV-$TAG.ipa"
+          test -f altstore.json
+          gh release create "$TAG" \
+            "GlassIPTV-$TAG.apk" "GlassIPTV-$TAG.ipa" altstore.json \
+            --repo richomeless/GlassIPTV \
+            --target "${{ github.sha }}" \
+            --title "Build #${{ github.run_number }}" \
+            --notes "${COMMIT_MSG:-Manual build}
+
+          Android: GlassIPTV-$TAG.apk
+          iPhone: GlassIPTV-$TAG.ipa (غير موقّع، يثبّت بـ SideStore/AltStore)
+          مصدر SideStore للتحديثات: https://github.com/richomeless/GlassIPTV/releases/latest/download/altstore.json"
