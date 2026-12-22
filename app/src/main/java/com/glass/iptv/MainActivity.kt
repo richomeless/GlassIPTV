@@ -326,7 +326,7 @@ private val GlassStroke = Brush.linearGradient(listOf(Color.White.copy(0.75f), C
 // زجاج مضبب حقيقي: تمويه قوي مع رفع التشبع زي زجاج iOS (يشتغل من أندرويد 12)
 @androidx.annotation.RequiresApi(31)
 fun frostEffect(radius: Float): androidx.compose.ui.graphics.RenderEffect {
-    val cm = android.graphics.ColorMatrix().apply { setSaturation(1.7f) }
+    val cm = android.graphics.ColorMatrix().apply { setSaturation(3.0f) } // تشبع ×3 مثل زجاج Nagram
     val sat = android.graphics.RenderEffect.createColorFilterEffect(android.graphics.ColorMatrixColorFilter(cm))
     val blur = android.graphics.RenderEffect.createBlurEffect(radius, radius, android.graphics.Shader.TileMode.CLAMP)
     return android.graphics.RenderEffect.createChainEffect(sat, blur).asComposeRenderEffect()

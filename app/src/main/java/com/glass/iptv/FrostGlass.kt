@@ -69,53 +69,77 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.media3.ui.PlayerView
-import kotlinx.coroutines.delay
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.draw.shadow
 
 // ───────────────────────────────────────────────────────────────────────────────
-// فروستد جلاس بنفس وصفة HushGram (GlassTabBar): خلفية حقيقية مموّهة + رفع تشبع 1.5 + صبغة داكنة
-// + لمعة (sheen) من فوق لتحت + حد رفيع + ثني الحافة (rim) بشيدر يعكس الخلفية قرب الأطراف.
+// زجاج المشغّل على وصفة Liquid Glass في Nagram/Telegram (أعيد تنفيذها بأسلوبنا، الأرقام من الـ APK):
+// التقاط الخلفية مصغّرة ×5، تمويه 7dp، رفع تشبع ×3، ثم انكسار عدسي عند الحافة
+// (سماكة min(11dp, أصغر بُعد/5)، معامل انكسار 1.5، شدة 0.75) والتنت يُدمج داخل الشيدر.
+// الفرق عندنا: الخلفية فيديو من TextureView لا محتوى مرسوم، فنلتقط لقطة مصغّرة بمزامنة
+// إطارات الشاشة (حتى 60/ثانية أثناء التشغيل) بدل إعادة تسجيل RenderNode كل إطار.
 // ───────────────────────────────────────────────────────────────────────────────
 
-private const val SNAP_W = 192
-private const val SNAP_H = 108
-private const val SNAP_MS = 33L          // نفس RECORD_EVERY_MS في HushGram (~30 لقطة بالثانية)
-private const val SATURATION = 1.5f      // نفس تشبع HushGram
-private const val BLUR_DP = 12f
-private const val PAD_DP = 28f           // الخلفية تمتد خارج الشكل عشان التمويه ما يخفت عند الحواف
-private const val RIM_BAND = 0.42f       // عمق شريط الثني من الحافة (نسبة من نص الارتفاع) = RIM_BAND في HushGram
+private const val DOWNSAMPLE = 5          // GLASS_DOWNSAMPLE في Nagram
+private const val SNAP_MIN_W = 160
+private const val SNAP_MAX_W = 360
+private const val FRAME_MIN_NS = 15_000_000L   // سقف ~60 لقطة/ثانية
+private const val PAUSED_MS_NS = 250_000_000L  // والفيديو واقف: 4 لقطات/ثانية تكفي (الزوم/التدوير يتحركان بالتحويل الحي)
+private const val SATURATION = 3.0f       // getSaturationX3RenderEffect في Nagram
+private const val BLUR_DP = 7f            // نصف قطر تمويه الزجاج (لا الـ frosted تبع الشيتات 36dp)
+private const val PAD_DP = 28f            // الخلفية تمتد خارج الشكل عشان التمويه والانكسار ما يخفتان عند الحواف
+private const val THICKNESS_DP = 11f      // سماكة العدسة القصوى، وتُحصر بأصغر بُعد/5
+// تنت المشغّل الداكن (يُدمج premultiplied داخل شيدر الانكسار مثل foreground_color في Nagram)
+private val TINT = Color(0xFF14141A).copy(alpha = 0.34f)
 
-// نفس RIM_SHADER في GlassLens.java: داخل الشريط تنعكس الخلفية على حافته الداخلية، فتبان الحافة كحافة زجاج حقيقية
-private const val RIM_SRC = """
+// انكسار عدسي: قرب الحافة ينحني سطح الزجاج (سماكة thickness) فتنكسر صورة الخلفية
+// بمعامل 1.5 وشدة 0.75، والوسط يبقى مستويًا. أعيدت كتابة الرياضيات بأسلوبنا.
+private const val LENS_SRC = """
 uniform shader content;
 uniform float4 box;
 uniform float radius;
-uniform float band;
-half4 main(float2 p) {
-  float2 mid = (box.xy + box.zw) * 0.5;
-  float2 hs = (box.zw - box.xy) * 0.5;
-  float2 q = abs(p - mid) - (hs - float2(radius));
-  float d = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-  float inside = clamp(0.5 - d, 0.0, 1.0);
+uniform float thickness;
+uniform float4 tint;
+float sdBox(float2 p, float2 halfSize, float r) {
+  float2 q = abs(p) - halfSize + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+half4 main(float2 frag) {
+  float2 center = (box.xy + box.zw) * 0.5;
+  float2 halfSize = (box.zw - box.xy) * 0.5;
+  float2 p = frag - center;
+  float sd = sdBox(p, halfSize, radius);
+  float gx = sdBox(p + float2(1.0, 0.0), halfSize, radius) - sd;
+  float gy = sdBox(p + float2(0.0, 1.0), halfSize, radius) - sd;
+  float inside = clamp(0.5 - sd, 0.0, 1.0);
   if (inside <= 0.0) return half4(0.0);
-  float2 side = sign(p - mid);
-  float2 normal = q.x > 0.0 && q.y > 0.0 ? normalize(q) * side
-      : (q.x > q.y ? float2(side.x, 0.0) : float2(0.0, side.y));
-  float depth = max(0.0, -d);
-  float2 source = depth < band ? p - normal * (2.0 * (band - depth)) : p;
-  return content.eval(source) * inside;
+  float t = max(thickness, 1.0);
+  float cosN = clamp((t + min(sd, 0.0)) / t, 0.0, 1.0);
+  float sinN = sqrt(max(0.0, 1.0 - cosN * cosN));
+  float3 normal = normalize(float3(gx * cosN, gy * cosN, sinN));
+  float3 bent = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / 1.5);
+  float h = sd < -t ? t : sqrt(max(0.0, sd * (-2.0 * t - sd)));
+  float len = (h + 8.0 * t) / max(0.001, -bent.z);
+  float2 uv = frag + bent.xy * len * 0.75;
+  uv = clamp(uv, box.xy + 0.5, box.zw - 0.5);
+  half4 bg = content.eval(uv);
+  half4 outColor = half4(tint.rgb + bg.rgb * (1.0 - tint.a), tint.a + bg.a * (1.0 - tint.a));
+  return outColor * inside;
 }
 """
 
 @androidx.annotation.RequiresApi(33)
-private fun rimOn(inner: AndroidRenderEffect, w: Int, h: Int, pad: Int, corner: Float): AndroidRenderEffect {
-    val sh = RuntimeShader(RIM_SRC)
+private fun lensOn(inner: AndroidRenderEffect, w: Int, h: Int, pad: Int, corner: Float, thickness: Float): AndroidRenderEffect {
+    val sh = RuntimeShader(LENS_SRC)
     sh.setFloatUniform("box", pad.toFloat(), pad.toFloat(), (pad + w).toFloat(), (pad + h).toFloat())
     sh.setFloatUniform("radius", corner)
-    sh.setFloatUniform("band", RIM_BAND * minOf(w, h) / 2f)
+    sh.setFloatUniform("thickness", thickness)
+    val a = TINT.alpha
+    sh.setFloatUniform("tint", TINT.red * a, TINT.green * a, TINT.blue * a, a)
     return AndroidRenderEffect.createChainEffect(AndroidRenderEffect.createRuntimeShaderEffect(sh, "content"), inner)
 }
 
-// تمويه + تشبع (+ ثني الحافة من أندرويد 13). التمويه أولاً ثم التشبع، مثل HushGram
+// تمويه 7dp أولاً ثم تشبع ×3، وفوقهما الانكسار العدسي من أندرويد 13 (قبلها يبقى التمويه والتشبع)
 @androidx.annotation.RequiresApi(31)
 private fun frostFx(blur: Float, w: Int, h: Int, pad: Int, corner: Float): androidx.compose.ui.graphics.RenderEffect {
     val cm = ColorMatrix().apply { setSaturation(SATURATION) }
@@ -128,9 +152,10 @@ private fun frostFx(blur: Float, w: Int, h: Int, pad: Int, corner: Float): andro
     return fx.asComposeRenderEffect()
 }
 
-// طبقة الزجاج فوق الخلفية المموّهة: صبغة داكنة (dark tint) + لمعة من فوق تتلاشى + حد رفيع لامع
+// طبقة الزجاج فوق الخلفية المموّهة المنكسرة: لمعة من فوق تتلاشى + حد رفيع لامع + ظل 1dp
+// (التنت الداكن صار داخل شيدر الانكسار، فلا يُرسم هنا حتى لا يتضاعف)
 fun Modifier.frostPill(shape: Shape): Modifier = this
-    .background(Color(0xFF14141A).copy(alpha = 0.34f), shape)
+    .shadow(1.dp, shape, clip = false)
     .background(Brush.verticalGradient(listOf(Color.White.copy(0.20f), Color.White.copy(0.03f))), shape)
     .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(0.62f), Color.White.copy(0.10f), Color.White.copy(0.36f))), shape)
 
@@ -221,7 +246,7 @@ private fun FrostLayer(
     }
 }
 
-// الخلفية الحية: لقطة من الفيديو (~30 بالثانية) تُرسم بنفس تحويل الفيديو (تدوير/تكبير) ثم تتموّه وتُقصّ على شكل كل عنصر
+// الخلفية الحية: لقطة مصغّرة من الفيديو بمزامنة الإطارات تُرسم بنفس تحويل الفيديو (تدوير/تكبير) ثم تتموّه وتنكسر وتُقصّ على شكل كل عنصر
 @Composable
 fun FrostBackdrop(
     pv: PlayerView?, items: List<FrostItem>,
@@ -229,20 +254,32 @@ fun FrostBackdrop(
 ) {
     val live = items.filter { it.rect != null && it.alpha > 0.01f }
     val on = pv != null && live.isNotEmpty() && Build.VERSION.SDK_INT >= 31
-    val bmp = remember { Bitmap.createBitmap(SNAP_W, SNAP_H, Bitmap.Config.ARGB_8888) }
-    val img = remember { bmp.asImageBitmap() }
+    var bmp by remember { mutableStateOf(Bitmap.createBitmap(192, 108, Bitmap.Config.ARGB_8888)) }
+    var img by remember { mutableStateOf(bmp.asImageBitmap()) }
     var tick by remember { mutableIntStateOf(0) }
     var tvW by remember { mutableIntStateOf(0) }
     var tvH by remember { mutableIntStateOf(0) }
     LaunchedEffect(on, pv) {
         if (!on) return@LaunchedEffect
+        var last = 0L
         while (true) {
-            val tv = pv?.videoSurfaceView as? TextureView
-            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                val ok = try { tv.getBitmap(bmp); true } catch (_: Throwable) { false }
-                if (ok) { tvW = tv.width; tvH = tv.height; tick++ }
+            withFrameNanos { now ->
+                val playing = pv?.player?.isPlaying == true
+                if (now - last >= if (playing) FRAME_MIN_NS else PAUSED_MS_NS) {
+                    val tv = pv?.videoSurfaceView as? TextureView
+                    if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+                        // لقطة مصغّرة ×5 مثل التقاط Nagram، بعرض محصور حتى لا تكبر على الشاشات العريضة
+                        val sw = (tv.width / DOWNSAMPLE).coerceIn(SNAP_MIN_W, SNAP_MAX_W)
+                        val sh = (sw.toLong() * tv.height / tv.width).toInt().coerceAtLeast(1)
+                        if (bmp.width != sw || bmp.height != sh) {
+                            bmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+                            img = bmp.asImageBitmap()
+                        }
+                        val ok = try { tv.getBitmap(bmp); true } catch (_: Throwable) { false }
+                        if (ok) { tvW = tv.width; tvH = tv.height; tick++; last = now }
+                    }
+                }
             }
-            delay(SNAP_MS)
         }
     }
     var origin by remember { mutableStateOf(Offset.Zero) }
