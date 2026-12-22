@@ -147,7 +147,7 @@ private fun frostFx(blur: Float, w: Int, h: Int, pad: Int, corner: Float): andro
     val bl = AndroidRenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP)
     var fx = AndroidRenderEffect.createChainEffect(sat, bl)
     if (Build.VERSION.SDK_INT >= 33) {
-        try { fx = rimOn(fx, w, h, pad, corner) } catch (_: Throwable) { }
+        try { fx = lensOn(fx, w, h, pad, corner, minOf(THICKNESS_DP * blur / BLUR_DP, minOf(w, h) / 5f)) } catch (_: Throwable) { }
     }
     return fx.asComposeRenderEffect()
 }
